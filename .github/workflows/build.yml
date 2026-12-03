@@ -43,6 +43,17 @@ jobs:
           )
           Set-Content -Path "build.user.bat" -Value $userBat -Encoding ASCII
 
+      - name: Apply network seek patches to LAVFilters and FFmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = (Get-Location).Path
+          git -C src/thirdparty/LAVFilters/src apply --ignore-space-change --whitespace=nowarn "$root\patches\lavfilters-network-seek.patch"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git -C src/thirdparty/LAVFilters/src/ffmpeg apply --ignore-space-change --whitespace=nowarn "$root\patches\ffmpeg-network-seek.patch"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Applied LAVFilters and FFmpeg network seek patches cleanly."
+
       - name: Build MPC-HC x64 Release (with LAVFilters64)
         shell: cmd
         run: |

@@ -1,0 +1,137 @@
+diff --git a/libavformat/MatroskaParser.c b/libavformat/MatroskaParser.c
+index 7ae3918cfc..68fe44febc 100644
+--- a/libavformat/MatroskaParser.c
++++ b/libavformat/MatroskaParser.c
+@@ -2814,6 +2814,9 @@ static int  readMoreBlocks(MatroskaFile *mf) {
+ 
+     ret = EOF;
+ 
++    if (strncmp(mf->errmsg, "I/O Error:", 10) == 0)
++      goto ex;
++
+     if (++retries > 3) // don't try too hard
+       goto ex;
+ 
+@@ -3696,7 +3699,7 @@ void  mkv_Seek(MatroskaFile *mf,ulonglong timecode,unsigned flags) {
+     return;
+   }
+ 
+-  if (mf->nCues == 0)
++  if (mf->nCues == 0 && !(flags & MKVF_SEEK_NO_REINDEX))
+     reindex(mf);
+ 
+   if (mf->nCues == 0)
+@@ -3708,8 +3711,10 @@ void  mkv_Seek(MatroskaFile *mf,ulonglong timecode,unsigned flags) {
+   j = mf->nCues - 1;
+ 
+   // get pre-existing subtitles that should be displayed at timecode
+-  subPreQueues = QsStructAlloc(mf);
+-  GetSubtitlePreroll(mf, timecode, subPreQueues);
++  if (!(flags & MKVF_SEEK_NO_SUBTITLE_PREROLL)) {
++    subPreQueues = QsStructAlloc(mf);
++    GetSubtitlePreroll(mf, timecode, subPreQueues);
++  }
+ 
+   for (;;) {
+     if (i > j) {
+@@ -3833,28 +3838,30 @@ again:;
+           }
+ 
+         if (z == mf->nTracks) {
+-          for (int i = 0; i < mf->nTracks; ++i) {
+-            if (subPreQueues[i].head) { // if the subPreQueues are not empty
+-              ulonglong fp = filepos(mf);
+-              struct QueueEntry *qe;
+-              struct Queue tmpQ = { .head = NULL, .tail = NULL };
+-
+-              // remove any subtitles from queues that are duplicates of stuff in subPreQueues
+-              if (mf->Tracks[i]->Type == TT_SUB)
+-                while (mf->Queues[i].head && mf->Queues[i].head->Start <= timecode)
+-                  QFree(mf, QGet(&mf->Queues[i]));
+-
+-              // from subPreQueues, filter out any subtitle blocks that we'll see later on in the file
+-              // (prevents the occasional case of having a subtitle displayed twice)
+-              while (qe = subPreQueues[i].head)
+-                  if (qe->Position < fp)
+-                      QPut(&tmpQ, QGet(&subPreQueues[i]));
+-                  else
+-                      QFree(mf, QGet(&subPreQueues[i]));
+-              subPreQueues[i] = tmpQ;
++          if (subPreQueues) {
++            for (int i = 0; i < mf->nTracks; ++i) {
++              if (subPreQueues[i].head) { // if the subPreQueues are not empty
++                ulonglong fp = filepos(mf);
++                struct QueueEntry *qe;
++                struct Queue tmpQ = { .head = NULL, .tail = NULL };
++
++                // remove any subtitles from queues that are duplicates of stuff in subPreQueues
++                if (mf->Tracks[i]->Type == TT_SUB)
++                  while (mf->Queues[i].head && mf->Queues[i].head->Start <= timecode)
++                    QFree(mf, QGet(&mf->Queues[i]));
++
++                // from subPreQueues, filter out any subtitle blocks that we'll see later on in the file
++                // (prevents the occasional case of having a subtitle displayed twice)
++                while (qe = subPreQueues[i].head)
++                    if (qe->Position < fp)
++                        QPut(&tmpQ, QGet(&subPreQueues[i]));
++                    else
++                        QFree(mf, QGet(&subPreQueues[i]));
++                subPreQueues[i] = tmpQ;
++              }
+             }
++            QsDumpHead(mf->Queues, subPreQueues, mf->nTracks); // add pre-existing subtitles to the queues
+           }
+-          QsDumpHead(mf->Queues, subPreQueues, mf->nTracks); // add pre-existing subtitles to the queues
+           goto dealloc;
+         }
+       }
+diff --git a/libavformat/MatroskaParser.h b/libavformat/MatroskaParser.h
+index b9992c8b9f..2663bf2ff2 100644
+--- a/libavformat/MatroskaParser.h
++++ b/libavformat/MatroskaParser.h
+@@ -392,6 +392,8 @@ X ulonglong   mkv_GetSegmentTop(MatroskaFile *mf);
+  */
+ #define	MKVF_SEEK_TO_PREV_KEYFRAME          1
+ #define	MKVF_SEEK_TO_PREV_KEYFRAME_STRICT   2
++#define	MKVF_SEEK_NO_SUBTITLE_PREROLL       4
++#define	MKVF_SEEK_NO_REINDEX                8
+ 
+ X void	      mkv_Seek(/* in */ MatroskaFile *mf,
+ 		       /* in */	ulonglong timecode /* in ns */,
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 2f4f522363..ec8a24ad5c 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2425,8 +2425,16 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+         }
+     } else {
+         /* can't soft seek; always open new connection */
+-        old_hd = s->hd;
+-        s->hd = NULL;
++        if (!h->is_streamed) {
++            /* Close previous connection before opening the next one so hosts
++             * enforcing 1 concurrent download per IP (e.g. Pixeldrain) do not
++             * reject seeks with HTTP 403 max_concurrent_downloads. */
++            ffurl_closep(&s->hd);
++            old_hd = NULL;
++        } else {
++            old_hd = s->hd;
++            s->hd = NULL;
++        }
+     }
+ 
+     if ((ret = http_open_cnx(h, &options, 1)) < 0 &&
+diff --git a/libavformat/matroskadec_haali.c b/libavformat/matroskadec_haali.c
+index 744fc9ee2b..d5e42524f9 100644
+--- a/libavformat/matroskadec_haali.c
++++ b/libavformat/matroskadec_haali.c
+@@ -2310,6 +2310,9 @@ static int mkv_read_seek(AVFormatContext *s, int stream_index, int64_t timestamp
+   int mkvflags = (!(flags & AVSEEK_FLAG_ANY) && !(s->flags & AVFMT_FLAG_NETWORK)) ? MKVF_SEEK_TO_PREV_KEYFRAME : 0;
+   int64_t cur_dts;
+ 
++  if (s->flags & AVFMT_FLAG_NETWORK)
++    mkvflags |= MKVF_SEEK_NO_SUBTITLE_PREROLL | MKVF_SEEK_NO_REINDEX;
++
+   /* Switch to another edition if requested */
+   if (ctx->next_edition > -1) {
+     av_log(s, AV_LOG_INFO, "switching to edition %d\n", ctx->next_edition);
